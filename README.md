@@ -16,6 +16,7 @@ The result is a fast, offline-friendly nautical chart layer for Canadian waters.
 ```
 GET /tiles/{z}/{x}/{y}.png
 GET /healthz
+GET /upstream[?probe=true]
 ```
 
 Point your client at `http://<host>:8001/tiles/{z}/{x}/{y}.png`. Coverage is everywhere CHS publishes ENC data — Canadian coastal and inland waters, from the Pacific to the Atlantic to the Arctic.
@@ -40,7 +41,12 @@ All settings are environment variables. Defaults are tuned for typical use; you 
 | `MAX_TILE_BYTES` | `2097152` (2 MiB) | Hard cap on upstream response size; larger responses are rejected with HTTP 502. |
 | `CONTACT` | *(empty)* | Optional contact string (email or URL) appended to the outbound `User-Agent`. Strongly recommended when running publicly so CHS can reach you instead of silently blocking. |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted-proxy list for uvicorn's `--proxy-headers`. Set this to your reverse-proxy IP (or `*` if you trust the surrounding network) so the rate limiter sees real client IPs from `X-Forwarded-For`. |
-| `UPSTREAM_TIMEOUT` | `30` | Seconds to wait for the CHS service before returning HTTP 502. |
+| `UPSTREAM_TIMEOUT` | `30` | Overall seconds to wait for a CHS response. On expiry the fetch is retried, then the request falls back to a stale cached tile or HTTP 503. |
+| `UPSTREAM_CONNECT_TIMEOUT` | `5` | Seconds allowed for the TCP+TLS connect phase alone. Kept short on purpose: when CHS is unwell it accepts the TCP connection and then stalls the TLS handshake for ~12s, and without a separate connect budget those doomed handshakes occupy `UPSTREAM_CONCURRENCY`. |
+| `UPSTREAM_RETRIES` | `2` | Retries after the first attempt for *transient* failures (connection drops, timeouts, HTTP 429/5xx). Permanent failures — wrong content type, oversized body, non-PNG bytes — are never retried. |
+| `RETRY_BASE_DELAY` | `0.25` | Seconds before the first retry, doubled per attempt plus jitter. Deliberately much tighter than `chs-mkmap`'s 1.0s: a tile request is synchronous and the map client gives up quickly. |
+| `BREAKER_THRESHOLD` | `5` | Consecutive failed upstream fetches before the circuit opens. While open, upstream is not called at all and requests resolve immediately to a stale tile or 503. Set to `0` to disable the breaker. |
+| `BREAKER_COOLDOWN_SECONDS` | `30` | How long the circuit stays open before letting one probe request through. Also sent as the `Retry-After` value on 503 responses. |
 | `LOG_LEVEL` | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
 ### Tile coordinate scheme
@@ -64,7 +70,15 @@ y = int((1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * n)
 
 Tiles are written as `${CACHE_DIR}/{z}/{x}/{y}.png` with atomic replace (no partial files on crash). The cache is content-stable — you can safely rsync, snapshot, or back it up while the server is running. Clearing it is as simple as `rm -rf` on the directory.
 
-Responses include an `X-Cache: HIT` or `X-Cache: MISS` header so you can verify caching is working.
+Responses include an `X-Cache` header so you can verify caching is working:
+
+| `X-Cache` | Meaning |
+| --- | --- |
+| `HIT` | Served from cache, within `CACHE_TTL_MINUTES`. |
+| `MISS` | Fetched from CHS on this request, then cached. |
+| `STALE` | CHS was unreachable, so a cached tile past its TTL was served instead. Charts change on a notice-to-mariners cadence, so an expired tile beats a hole in the chart. |
+
+A tile that is neither cached nor fetchable returns **HTTP 503** with a `Retry-After` header — never a 500.
 
 ## Run locally (docker compose)
 
@@ -114,6 +128,59 @@ Optionally add the env vars from the configuration table above under **Add anoth
 ### Updates
 
 The GitHub Actions workflow rebuilds and pushes `latest` (plus a `sha-<commit>` tag) on every push to `main`. On the NAS, Unraid's **Check for Updates** in the Docker tab will pick up the new image. The cache directory is preserved across image updates.
+
+## Troubleshooting
+
+### Charts don't load / tiles come back 503
+
+CHS is a free government service with no SLA, and it goes through multi-minute
+windows where it accepts the TCP connection on :443 and then drops the TLS
+handshake. The proxy rides these out rather than failing hard, but if nothing
+is cached for the area you're looking at there is nothing it can serve.
+
+Ask the proxy first:
+
+```bash
+curl -s http://<host>:8001/upstream?probe=true
+```
+
+`breaker_open: true`, a rising `consecutive_failures`, or a `probe` that is not
+`ok` all mean CHS is the problem, not your setup. Then confirm independently:
+
+```bash
+curl -sS -m 20 -o /dev/null -w "HTTP %{http_code}\n" "https://egisp.dfo-mpo.gc.ca/arcgis/rest/services/chs/ENC_MaritimeChartService/MapServer?f=json"
+```
+
+`HTTP 200` means CHS is healthy. `HTTP 000` with `SSL_ERROR_SYSCALL` or
+`unexpected eof while reading` is the outage signature — the TLS handshake is
+being dropped. In the container log the same failure reads as
+`network error: ConnectError(...)` and, if you are on an older build that
+predates the retry handling, as an `httpx.ConnectError` traceback out of
+`start_tls`. Nothing to fix locally: it recovers on its own, and the proxy
+picks back up without a restart.
+
+Worth ruling out, in order:
+
+1. **Is it really upstream?** `nc -vz egisp.dfo-mpo.gc.ca 443` succeeding while
+   the curl above fails confirms the handshake — not DNS or routing — is what
+   breaks.
+2. **Is it just you?** Try the same curl from a different network. The outages
+   are visible from everywhere, so a failure only on your network points at
+   local DNS or a firewall instead.
+3. **Endpoint drift.** If CHS returns 200 but every tile still fails, compare
+   the service definition's layer list against `CHS_LAYERS` and the export path
+   against `CHS_EXPORT_URL`. Both are overridable without a rebuild.
+
+There is no second CHS host to fail over to — the `gist.dfo-mpo.gc.ca` mirror
+that turns up in search results no longer resolves. Pre-warming the cache for
+areas you care about, with `chs-mkmap` or by panning over them while CHS is
+healthy, is the only real mitigation.
+
+### The log is full of tracebacks
+
+Upstream connection failures should produce one `WARNING` line each, not a
+traceback. If you are seeing tracebacks, you're running a build from before
+this handling existed — rebuild.
 
 ## Layer reference
 

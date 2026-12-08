@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import os
+import random
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -31,6 +32,26 @@ CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/var/cache/chs_tiles"))
 TILE_SIZE = int(os.environ.get("TILE_SIZE", "256"))
 UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "30"))
 MAX_ZOOM = int(os.environ.get("MAX_ZOOM", "17"))
+
+# Connect-phase timeout, kept much shorter than the overall timeout. The CHS
+# front end has been observed accepting TCP on :443 and then stalling the TLS
+# handshake for ~12s before dropping it; without a separate connect budget
+# those doomed handshakes sit in UPSTREAM_CONCURRENCY and stall real requests.
+UPSTREAM_CONNECT_TIMEOUT = float(os.environ.get("UPSTREAM_CONNECT_TIMEOUT", "5"))
+
+# Retry policy for transient upstream failures (connection drops, timeouts,
+# HTTP 429/5xx). Deliberately much tighter than the chs-mkmap CLI's policy:
+# a tile request is synchronous and the map client gives up quickly, so the
+# worst case here stays well under a second.
+UPSTREAM_RETRIES = int(os.environ.get("UPSTREAM_RETRIES", "2"))
+RETRY_BASE_DELAY = float(os.environ.get("RETRY_BASE_DELAY", "0.25"))
+
+# Circuit breaker. After this many consecutive failed upstream fetches we stop
+# calling upstream for the cooldown window and serve stale-or-503 immediately,
+# so a multi-minute CHS outage does not turn every map pan into dozens of
+# doomed connections (and dozens of log lines). Set threshold to 0 to disable.
+BREAKER_THRESHOLD = int(os.environ.get("BREAKER_THRESHOLD", "5"))
+BREAKER_COOLDOWN_SECONDS = float(os.environ.get("BREAKER_COOLDOWN_SECONDS", "30"))
 
 # Cache TTL in minutes. Tiles older than this are treated as a miss and
 # re-fetched from upstream. Default is 14 days; set to 0 (or negative) to
@@ -86,6 +107,89 @@ _inflight_lock = asyncio.Lock()
 _upstream_semaphore = asyncio.Semaphore(UPSTREAM_CONCURRENCY)
 
 
+class TransientFetchError(Exception):
+    """Raised for upstream failures that warrant a retry.
+
+    Mirrors chs_mkmap.cli.TransientFetchError: transport errors, timeouts and
+    HTTP 429/5xx are transient; a bad content type or a malformed PNG is not.
+    """
+
+
+class UpstreamBreaker:
+    """Counts consecutive upstream failures and trips for a cooldown window."""
+
+    def __init__(self, threshold: int, cooldown: float):
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self._failures = 0
+        self._opened_at = 0.0
+        self._tripped = False
+        self._last_success: float | None = None
+        self._lock = asyncio.Lock()
+
+    async def allow(self) -> bool:
+        """True if upstream should be called now."""
+        if self.threshold <= 0:
+            return True
+        async with self._lock:
+            if self._failures < self.threshold:
+                return True
+            if (time.monotonic() - self._opened_at) >= self.cooldown:
+                # Half-open: let one probe through. Hold the counter one below
+                # the threshold so a single failure re-opens immediately.
+                self._failures = self.threshold - 1
+                return True
+            return False
+
+    async def record_success(self) -> None:
+        async with self._lock:
+            was_open = self._tripped
+            self._failures = 0
+            self._opened_at = 0.0
+            self._tripped = False
+            self._last_success = time.monotonic()
+        if was_open:
+            log.info("upstream recovered; circuit closed")
+
+    async def record_failure(self) -> None:
+        async with self._lock:
+            self._failures += 1
+            open_now = self.threshold > 0 and self._failures >= self.threshold
+            # Log only on the transition. Concurrent in-flight failures can
+            # push the counter past the threshold; after a half-open probe
+            # fails the counter lands back exactly on it, which is a new
+            # cooldown window and does deserve a line.
+            newly_tripped = self.threshold > 0 and self._failures == self.threshold
+            if open_now:
+                self._opened_at = time.monotonic()
+                self._tripped = True
+                failures = self._failures
+        if newly_tripped:
+            log.warning(
+                "upstream circuit open after %d consecutive failures; "
+                "pausing upstream calls for %.0fs",
+                failures, self.cooldown,
+            )
+
+    async def snapshot(self) -> dict[str, object]:
+        async with self._lock:
+            now = time.monotonic()
+            is_open = (
+                self.threshold > 0
+                and self._failures >= self.threshold
+                and (now - self._opened_at) < self.cooldown
+            )
+            since = None if self._last_success is None else round(now - self._last_success, 1)
+            return {
+                "open": is_open,
+                "consecutive_failures": self._failures,
+                "seconds_since_last_success": since,
+            }
+
+
+_breaker = UpstreamBreaker(BREAKER_THRESHOLD, BREAKER_COOLDOWN_SECONDS)
+
+
 def tile_to_bbox(z: int, x: int, y: int) -> tuple[float, float, float, float]:
     n = 2**z
     tile = HALF * 2 / n
@@ -130,7 +234,18 @@ def cache_is_fresh(path: Path) -> bool:
     return (time.time() - mtime) < CACHE_TTL_SECONDS
 
 
-async def fetch_upstream(client: httpx.AsyncClient, z: int, x: int, y: int) -> bytes:
+def read_cache_bytes(path: Path) -> bytes | None:
+    """Return the cached tile regardless of TTL, or None if unusable."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return data or None
+
+
+async def _fetch_upstream_once(
+    client: httpx.AsyncClient, z: int, x: int, y: int
+) -> bytes:
     xmin, ymin, xmax, ymax = tile_to_bbox(z, x, y)
     params = {
         "bbox": f"{xmin},{ymin},{xmax},{ymax}",
@@ -143,44 +258,106 @@ async def fetch_upstream(client: httpx.AsyncClient, z: int, x: int, y: int) -> b
         "transparent": "true",
     }
     async with _upstream_semaphore:
-        async with client.stream("GET", CHS_EXPORT, params=params) as r:
-            if r.status_code != 200:
-                log.warning("upstream %s for z=%s x=%s y=%s", r.status_code, z, x, y)
-                raise HTTPException(status_code=502, detail="upstream error")
+        try:
+            async with client.stream("GET", CHS_EXPORT, params=params) as r:
+                # 429 and 5xx are worth another attempt; other non-200s are not.
+                if r.status_code == 429 or 500 <= r.status_code < 600:
+                    raise TransientFetchError(f"upstream HTTP {r.status_code}")
+                if r.status_code != 200:
+                    log.warning(
+                        "upstream %s for z=%s x=%s y=%s", r.status_code, z, x, y
+                    )
+                    raise HTTPException(status_code=502, detail="upstream error")
 
-            ctype = r.headers.get("content-type", "")
-            if not ctype.lower().startswith("image/"):
-                log.warning(
-                    "upstream non-image content-type %r for z=%s x=%s y=%s",
-                    ctype, z, x, y,
-                )
-                raise HTTPException(status_code=502, detail="upstream not an image")
+                ctype = r.headers.get("content-type", "")
+                if not ctype.lower().startswith("image/"):
+                    log.warning(
+                        "upstream non-image content-type %r for z=%s x=%s y=%s",
+                        ctype, z, x, y,
+                    )
+                    raise HTTPException(
+                        status_code=502, detail="upstream not an image"
+                    )
 
-            declared = r.headers.get("content-length")
-            if declared is not None:
-                try:
-                    if int(declared) > MAX_TILE_BYTES:
+                declared = r.headers.get("content-length")
+                if declared is not None:
+                    try:
+                        oversized = int(declared) > MAX_TILE_BYTES
+                    except ValueError:
+                        oversized = False
+                    if oversized:
                         raise HTTPException(
                             status_code=502, detail="upstream payload too large"
                         )
-                except ValueError:
-                    pass
 
-            chunks: list[bytes] = []
-            total = 0
-            async for chunk in r.aiter_bytes():
-                total += len(chunk)
-                if total > MAX_TILE_BYTES:
-                    raise HTTPException(
-                        status_code=502, detail="upstream payload too large"
-                    )
-                chunks.append(chunk)
-            data = b"".join(chunks)
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in r.aiter_bytes():
+                    total += len(chunk)
+                    if total > MAX_TILE_BYTES:
+                        raise HTTPException(
+                            status_code=502, detail="upstream payload too large"
+                        )
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+        except (httpx.TransportError, httpx.TimeoutException) as e:
+            # Connection refused/reset, TLS handshake drop, DNS failure, read
+            # timeout. These are the CHS outage signature; retry rather than
+            # letting the traceback escape as a 500.
+            raise TransientFetchError(f"network error: {e!r}") from e
 
     if not data.startswith(PNG_MAGIC):
         log.warning("upstream returned non-PNG bytes for z=%s x=%s y=%s", z, x, y)
         raise HTTPException(status_code=502, detail="upstream not a PNG")
     return data
+
+
+async def fetch_upstream(client: httpx.AsyncClient, z: int, x: int, y: int) -> bytes:
+    """Fetch one tile, retrying transient failures a bounded number of times."""
+    attempts = max(1, UPSTREAM_RETRIES + 1)
+    last: BaseException | None = None
+    for attempt in range(attempts):
+        try:
+            data = await _fetch_upstream_once(client, z, x, y)
+        except TransientFetchError as e:
+            last = e
+            if attempt == attempts - 1:
+                break
+            delay = RETRY_BASE_DELAY * (2**attempt) + random.uniform(0, 0.1)
+            log.info(
+                "tile %s/%s/%s: %s; retry %d/%d in %.2fs",
+                z, x, y, e, attempt + 1, attempts - 1, delay,
+            )
+            await asyncio.sleep(delay)
+        else:
+            await _breaker.record_success()
+            return data
+
+    await _breaker.record_failure()
+    raise TransientFetchError(f"gave up after {attempts} attempt(s): {last}")
+
+
+def stale_or_unavailable(path: Path, z: int, x: int, y: int, reason: str) -> Response:
+    """Serve an expired cached tile if we have one, else raise 503.
+
+    Charts change on a notice-to-mariners cadence, so an expired tile is far
+    more useful to a map client than a hole in the chart.
+    """
+    data = read_cache_bytes(path)
+    if data is not None:
+        log.warning(
+            "serving stale tile z=%s x=%s y=%s (%s)", z, x, y, reason
+        )
+        return Response(
+            content=data,
+            media_type="image/png",
+            headers={"X-Cache": "STALE"},
+        )
+    raise HTTPException(
+        status_code=503,
+        detail="upstream unavailable and no cached tile",
+        headers={"Retry-After": str(max(1, int(BREAKER_COOLDOWN_SECONDS)))},
+    )
 
 
 def write_cache_atomic(path: Path, data: bytes) -> None:
@@ -242,10 +419,10 @@ async def cache_eviction_loop() -> None:
 async def lifespan(app: FastAPI):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     app.state.client = httpx.AsyncClient(
-        timeout=UPSTREAM_TIMEOUT,
+        timeout=httpx.Timeout(UPSTREAM_TIMEOUT, connect=UPSTREAM_CONNECT_TIMEOUT),
         limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         headers={"User-Agent": USER_AGENT},
-        follow_redirects=False,
+        follow_redirects=True,
     )
     evictor = asyncio.create_task(cache_eviction_loop())
     try:
@@ -267,7 +444,41 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
+    # Deliberately does not touch upstream: this backs the container
+    # HEALTHCHECK, and a CHS outage must not get the container killed.
     return {"status": "ok"}
+
+
+@app.get("/upstream")
+async def upstream_status(probe: bool = False) -> dict[str, object]:
+    """Report upstream health, so 'is it CHS or is it me?' is one request."""
+    snap = await _breaker.snapshot()
+    out: dict[str, object] = {
+        "url": CHS_EXPORT,
+        "breaker_open": snap["open"],
+        "consecutive_failures": snap["consecutive_failures"],
+        "seconds_since_last_success": snap["seconds_since_last_success"],
+        "breaker_threshold": BREAKER_THRESHOLD,
+        "breaker_cooldown_seconds": BREAKER_COOLDOWN_SECONDS,
+    }
+    if probe:
+        # The MapServer root, i.e. the export URL without the extension path.
+        root = CHS_EXPORT.split("/exts/")[0]
+        started = time.monotonic()
+        try:
+            r = await app.state.client.get(root, params={"f": "json"})
+            out["probe"] = {
+                "ok": r.status_code == 200,
+                "status": r.status_code,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+            }
+        except (httpx.TransportError, httpx.TimeoutException) as e:
+            out["probe"] = {
+                "ok": False,
+                "error": repr(e),
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+            }
+    return out
 
 
 @app.get("/tiles/{z}/{x}/{y}.png")
@@ -289,6 +500,9 @@ async def serve_tile(request: Request, z: int, x: int, y: int) -> Response:
             headers={"X-Cache": "HIT"},
         )
 
+    if not await _breaker.allow():
+        return stale_or_unavailable(path, z, x, y, "upstream circuit open")
+
     key = (z, x, y)
     async with _inflight_lock:
         task = _inflight.get(key)
@@ -301,6 +515,9 @@ async def serve_tile(request: Request, z: int, x: int, y: int) -> Response:
 
     try:
         data = await task
+    except TransientFetchError as e:
+        log.warning("upstream unavailable for z=%s x=%s y=%s: %s", z, x, y, e)
+        return stale_or_unavailable(path, z, x, y, str(e))
     finally:
         if created:
             async with _inflight_lock:

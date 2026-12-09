@@ -17,6 +17,7 @@ The result is a fast, offline-friendly nautical chart layer for Canadian waters.
 GET /tiles/{z}/{x}/{y}.png
 GET /healthz
 GET /upstream[?probe=true]
+GET /viewer
 ```
 
 Point your client at `http://<host>:8001/tiles/{z}/{x}/{y}.png`. Coverage is everywhere CHS publishes ENC data — Canadian coastal and inland waters, from the Pacific to the Atlantic to the Arctic.
@@ -47,6 +48,7 @@ All settings are environment variables. Defaults are tuned for typical use; you 
 | `RETRY_BASE_DELAY` | `0.25` | Seconds before the first retry, doubled per attempt plus jitter. Deliberately much tighter than `chs-mkmap`'s 1.0s: a tile request is synchronous and the map client gives up quickly. |
 | `BREAKER_THRESHOLD` | `5` | Consecutive failed upstream fetches before the circuit opens. While open, upstream is not called at all and requests resolve immediately to a stale tile or 503. Set to `0` to disable the breaker. |
 | `BREAKER_COOLDOWN_SECONDS` | `30` | How long the circuit stays open before letting one probe request through. Also sent as the `Retry-After` value on 503 responses. |
+| `VIEWER_LAT` / `VIEWER_LON` / `VIEWER_ZOOM` | `49.20` / `-123.80` / `11` | Where `/viewer` opens. Defaults to the Strait of Georgia. |
 | `LOG_LEVEL` | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
 ### Tile coordinate scheme
@@ -128,6 +130,43 @@ Optionally add the env vars from the configuration table above under **Add anoth
 ### Updates
 
 The GitHub Actions workflow rebuilds and pushes `latest` (plus a `sha-<commit>` tag) on every push to `main`. On the NAS, Unraid's **Check for Updates** in the Docker tab will pick up the new image. The cache directory is preserved across image updates.
+
+## Diagnostic viewer (`/viewer`)
+
+Open `http://<host>:8001/viewer` for a map that reports what happens to every
+single tile request. It exists because map clients — Gaia GPS included — tell
+you nothing useful when a tile fails: you get a blank square and no status.
+
+It is served by the proxy itself rather than hosted separately, deliberately.
+Leaflet's default tile layer loads tiles as `<img src=...>`, and `img.onerror`
+exposes no HTTP status, so the built-in error event can only report *that* a
+tile failed. This viewer overrides `createTile` and fetches each tile with
+`fetch()` instead, which makes the status line, headers and error body
+readable — and `fetch()` against another origin would need CORS headers the
+proxy does not send. Same origin keeps it simple.
+
+Each tile is outlined by outcome, with a badge showing cache state, latency
+and size:
+
+| Outline | Meaning |
+| --- | --- |
+| green `HIT` | served from cache within TTL |
+| blue `MISS` | fetched from CHS on this request |
+| amber `STALE` | CHS unreachable; a cached tile past its TTL was served |
+| red, hatched | failed — the badge and log carry the HTTP status and reason |
+
+The side panel adds a per-tile log (status, `X-Cache`, latency, and the
+proxy's error `detail` including `Retry-After`), HIT/MISS/STALE/error counts,
+slowest and median latency, and a live `/upstream` readout of circuit state
+and consecutive failures, with a button to probe CHS on demand. It also prints
+the exact `{z}/{x}/{y}` URL template to paste into a map client, and draws the
+allowed-bbox rectangle so an HTTP 400 outside it explains itself.
+
+Two caveats. The map chrome loads Leaflet from unpkg (with SRI hashes), so the
+*browser* needs internet access; tile diagnostics work regardless. And it
+tells you what the proxy returns, not what your map client does with it — it
+will not reproduce a client's own URL template, zoom clamping, headers or
+concurrency.
 
 ## Troubleshooting
 

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import math
 import os
@@ -9,6 +10,8 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
+
+from chs_proxy import viewer
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -101,6 +104,12 @@ CONTACT = os.environ.get("CONTACT", "")
 USER_AGENT = (
     f"chs-tile-proxy/0.1 (+{CONTACT})" if CONTACT else "chs-tile-proxy/0.1"
 )
+
+# Where the /viewer map opens. Defaults to the Strait of Georgia, which has
+# dense chart detail and is useful for eyeballing whether rendering works.
+VIEWER_LAT = float(os.environ.get("VIEWER_LAT", "49.20"))
+VIEWER_LON = float(os.environ.get("VIEWER_LON", "-123.80"))
+VIEWER_ZOOM = int(os.environ.get("VIEWER_ZOOM", "11"))
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -485,6 +494,28 @@ async def upstream_status(probe: bool = False) -> dict[str, object]:
                 "elapsed_seconds": round(time.monotonic() - started, 3),
             }
     return out
+
+
+@app.get("/viewer", response_class=Response)
+async def viewer_page() -> Response:
+    """Diagnostic map viewer. See chs_proxy/viewer.py for why it exists."""
+    config = {
+        "max_zoom": MAX_ZOOM,
+        "tile_size": TILE_SIZE,
+        "cache_ttl_minutes": CACHE_TTL_MINUTES,
+        "rate_limit": RATE_LIMIT,
+        # [lat_min, lon_min, lat_max, lon_max]
+        "allow_bbox": [ALLOW_LAT_MIN, ALLOW_LON_MIN, ALLOW_LAT_MAX, ALLOW_LON_MAX],
+        "center": [VIEWER_LAT, VIEWER_LON],
+        "zoom": VIEWER_ZOOM,
+    }
+    return Response(
+        content=viewer.render(json.dumps(config)),
+        media_type="text/html; charset=utf-8",
+        # Never cache the page itself; it is a debugging tool and should always
+        # reflect the running server.
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/tiles/{z}/{x}/{y}.png")

@@ -129,7 +129,26 @@ Optionally add the env vars from the configuration table above under **Add anoth
 
 ### Updates
 
-The GitHub Actions workflow rebuilds and pushes `latest` (plus a `sha-<commit>` tag) on every push to `main`. On the NAS, Unraid's **Check for Updates** in the Docker tab will pick up the new image. The cache directory is preserved across image updates.
+Images are published **only when you push a `v*` tag** — pushing to `main`
+builds nothing. To cut a release:
+
+```bash
+git tag v0.4.0
+git push origin v0.4.0
+```
+
+That publishes `v0.4.0`, `sha-<commit>` and `latest` (the `latest` comes from
+metadata-action's default `flavor: latest=auto`, which applies it to tag
+builds). On the NAS, Unraid's **Check for Updates** in the Docker tab picks up
+the new image. The cache directory is preserved across image updates.
+
+A manual **Run workflow** (`workflow_dispatch`) builds and pushes a
+`sha-<commit>` tag and the branch name, but deliberately never moves
+`latest`, so a manual build cannot deploy by accident.
+
+Note that a branch push and a tag push are separate events: `git push origin
+main --tags` would fire the workflow once per matching ref. Push the tag on
+its own.
 
 ## Diagnostic viewer (`/viewer`)
 

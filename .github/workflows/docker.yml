@@ -1,8 +1,11 @@
 name: build-and-push
 
 on:
+  # Release builds only: a push to main no longer builds or publishes. Tag a
+  # commit (git tag v0.4.0 && git push origin v0.4.0) to cut a release.
+  # workflow_dispatch still allows a manual build, which publishes only a
+  # sha- tag (and the branch name) -- never :latest.
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -35,11 +38,16 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # metadata-action's default `flavor: latest=auto` already adds
+          # :latest for type=ref,event=tag, so a v* tag publishes :latest
+          # without an explicit rule. The old
+          # `type=raw,value=latest,enable={{is_default_branch}}` is gone
+          # deliberately: it would let a manual run from main publish :latest
+          # and quietly deploy.
           tags: |
             type=ref,event=branch
             type=ref,event=tag
             type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
         uses: docker/build-push-action@v7

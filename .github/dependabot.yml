@@ -22,3 +22,15 @@ updates:
     groups:
       docker:
         patterns: ["*"]
+    ignore:
+      # Dependabot only sees the runtime `FROM python:...` line, so a Python
+      # minor bump lands as a broken PR: the build stage still produces a venv
+      # for the old interpreter, and its cp3XX extension modules cannot load
+      # on the new one. A real move needs four pins changed together (both
+      # Dockerfile stages, requires-python in pyproject.toml, .python-version)
+      # plus `uv lock --upgrade` so the pinned deps have matching wheels.
+      # Patch bumps (e.g. 3.15.3 -> 3.15.4) stay enabled and are safe to merge.
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"

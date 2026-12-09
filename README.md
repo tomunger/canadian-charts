@@ -36,7 +36,7 @@ All settings are environment variables. Defaults are tuned for typical use; you 
 | `CACHE_MAX_BYTES` | `21474836480` (20 GiB) | On-disk cache size cap. A background task evicts oldest-mtime tiles when usage exceeds this. Set to `0` to disable eviction. |
 | `CACHE_EVICTION_INTERVAL_SECONDS` | `3600` | How often the eviction task runs. |
 | `ALLOW_LON_MIN` / `ALLOW_LAT_MIN` / `ALLOW_LON_MAX` / `ALLOW_LAT_MAX` | `-145` / `40` / `-50` / `85` | Lat/lon allowlist envelope. Tiles whose envelope does not intersect this bbox return HTTP 400. Default covers Canadian waters with offshore margin. |
-| `RATE_LIMIT` | `60/minute` | Per-IP rate limit applied to `/tiles/...`. Format is [slowapi-style](https://slowapi.readthedocs.io/) (e.g. `30/minute`, `10/second`, `1000/hour`). |
+| `RATE_LIMIT` | `600/minute` | Per-IP rate limit shared across **all** `/tiles/...` requests. Format is [slowapi-style](https://slowapi.readthedocs.io/) (e.g. `300/minute`, `10/second`, `1000/hour`). Keep it generous: one map screen is roughly 20-40 tiles and each pan or zoom re-requests a screenful, so a legitimate client can want several hundred tiles a minute. Cache hits count toward it. This guards against abuse of the proxy, not against loading CHS — upstream load is bounded by `UPSTREAM_CONCURRENCY`. `/healthz` and `/upstream` are never rate limited. |
 | `UPSTREAM_CONCURRENCY` | `8` | Process-wide cap on simultaneous outbound requests to CHS. |
 | `MAX_TILE_BYTES` | `2097152` (2 MiB) | Hard cap on upstream response size; larger responses are rejected with HTTP 502. |
 | `CONTACT` | *(empty)* | Optional contact string (email or URL) appended to the outbound `User-Agent`. Strongly recommended when running publicly so CHS can reach you instead of silently blocking. |
@@ -175,6 +175,17 @@ There is no second CHS host to fail over to — the `gist.dfo-mpo.gc.ca` mirror
 that turns up in search results no longer resolves. Pre-warming the cache for
 areas you care about, with `chs-mkmap` or by panning over them while CHS is
 healthy, is the only real mitigation.
+
+### Tiles return HTTP 429
+
+The client is over `RATE_LIMIT`, which is shared across all tile requests from
+one IP and counts cache hits as well as upstream fetches. The default of
+600/minute suits a single map client; raise it if you have several, or if a
+client re-requests aggressively while panning.
+
+If the proxy sits behind a reverse proxy, check `FORWARDED_ALLOW_IPS` — without
+it the limiter sees the reverse proxy's IP for everyone and throttles all your
+clients as one.
 
 ### The log is full of tracebacks
 

@@ -76,9 +76,15 @@ ALLOW_LAT_MIN = float(os.environ.get("ALLOW_LAT_MIN", "40.0"))
 ALLOW_LON_MAX = float(os.environ.get("ALLOW_LON_MAX", "-50.0"))
 ALLOW_LAT_MAX = float(os.environ.get("ALLOW_LAT_MAX", "85.0"))
 
-# Rate limit applied per client IP. With --proxy-headers, the client IP
-# is sourced from X-Forwarded-For.
-RATE_LIMIT = os.environ.get("RATE_LIMIT", "60/minute")
+# Rate limit applied per client IP across ALL tile requests. With
+# --proxy-headers, the client IP is sourced from X-Forwarded-For.
+#
+# This has to be generous: a single map screen is roughly 20-40 tiles, and
+# panning or zooming re-requests a whole screenful, so a real client can
+# legitimately ask for several hundred tiles a minute. Cache hits count too.
+# This limit exists to stop abuse of the proxy, not to protect CHS -- upstream
+# load is bounded by UPSTREAM_CONCURRENCY instead.
+RATE_LIMIT = os.environ.get("RATE_LIMIT", "600/minute")
 
 # Cap on concurrent outbound CHS requests from this process, so we never
 # hammer upstream regardless of how many clients are connected.
@@ -482,7 +488,12 @@ async def upstream_status(probe: bool = False) -> dict[str, object]:
 
 
 @app.get("/tiles/{z}/{x}/{y}.png")
-@limiter.limit(RATE_LIMIT)
+# shared_limit with a fixed scope, NOT limiter.limit: slowapi's per-endpoint
+# key includes the request path, so limiter.limit gave every tile URL its own
+# bucket -- a client could sweep unlimited distinct tiles while a harmless
+# repeat of one cached tile got throttled. A fixed scope makes the bucket
+# per-client, which is what was intended.
+@limiter.shared_limit(RATE_LIMIT, scope="tiles")
 async def serve_tile(request: Request, z: int, x: int, y: int) -> Response:
     if z < 0 or z > MAX_ZOOM:
         raise HTTPException(status_code=400, detail="zoom out of range")

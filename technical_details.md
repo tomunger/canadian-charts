@@ -9,6 +9,7 @@ with [README.md](README.md).
 - [Tile coordinate scheme](#tile-coordinate-scheme)
 - [Cache layout](#cache-layout)
 - [Behaviour when CHS is down](#behaviour-when-chs-is-down)
+- [TileJSON](#tilejson)
 - [Layer reference](#layer-reference)
 - [Diagnostic viewer internals](#diagnostic-viewer-internals)
 - [`chs-mkmap` reference](#chs-mkmap-reference)
@@ -41,6 +42,7 @@ uv run uvicorn chs_proxy.main:app --host 0.0.0.0 --port 8001
 
 ```
 GET /tiles/{z}/{x}/{y}.png
+GET /tiles.json
 GET /healthz
 GET /upstream[?probe=true]
 GET /viewer
@@ -54,7 +56,11 @@ container killed. Use `/upstream` to ask about CHS instead.
 since the last success. Add `?probe=true` to make one live request to the CHS
 service root and report its status and latency.
 
-`/healthz` and `/upstream` are never rate limited.
+`/tiles.json` returns a [TileJSON 3.0.0](https://github.com/mapbox/tilejson-spec)
+description of the tile set, generated from the running configuration — see
+[TileJSON](#tilejson) below.
+
+`/healthz`, `/upstream` and `/tiles.json` are never rate limited.
 
 ## Configuration
 
@@ -84,6 +90,11 @@ you usually only need to change `CACHE_DIR`.
 | `BREAKER_THRESHOLD` | `5` | Consecutive failed upstream fetches before the circuit opens. While open, upstream is not called at all and requests resolve immediately to a stale tile or 503. Set to `0` to disable the breaker. |
 | `BREAKER_COOLDOWN_SECONDS` | `30` | How long the circuit stays open before letting one probe request through. Also sent as the `Retry-After` value on 503 responses. |
 | `VIEWER_LAT` / `VIEWER_LON` / `VIEWER_ZOOM` | `49.20` / `-123.80` / `11` | Where `/viewer` opens. Defaults to the Strait of Georgia. |
+| `PUBLIC_BASE_URL` | *(empty)* | Absolute public base URL (e.g. `https://charts.example.com`) used for the tile endpoints inside `/tiles.json`, which the spec requires to be absolute. Left empty they are derived from the request — see the caveats under [TileJSON](#tilejson). Recommended for any public deployment. |
+| `TILEJSON_NAME` | `Canadian Nautical Charts` | `name` field in `/tiles.json`. |
+| `TILEJSON_DESCRIPTION` | *(see source)* | `description` field in `/tiles.json`. |
+| `TILEJSON_ATTRIBUTION` | CHS attribution + NOT FOR NAVIGATION | `attribution` field in `/tiles.json`. Plain text or HTML — **not** markdown; see below. |
+| `TILEJSON_MINZOOM` | `0` | `minzoom` advertised in `/tiles.json`. The server enforces no lower bound, so 0 is the honest default; raise it to advertise a narrower useful range. |
 | `LOG_LEVEL` | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
 ## Tile coordinate scheme
@@ -142,6 +153,72 @@ collapsing:
    one line per cooldown window.
 
 Transport failures are logged as a single `WARNING` line, never a traceback.
+
+## TileJSON
+
+`GET /tiles.json` returns a TileJSON 3.0.0 document. Every value describing
+what the server will serve is **derived from the live configuration**, not
+written down:
+
+| Field | Source |
+| --- | --- |
+| `tiles` | `PUBLIC_BASE_URL`, else derived from the request |
+| `bounds` | `ALLOW_LON_MIN` / `ALLOW_LAT_MIN` / `ALLOW_LON_MAX` / `ALLOW_LAT_MAX` |
+| `maxzoom` | `MAX_ZOOM` |
+| `minzoom` | `TILEJSON_MINZOOM` |
+| `center` | `VIEWER_LON` / `VIEWER_LAT` / `VIEWER_ZOOM` |
+| `name`, `description`, `attribution` | the matching `TILEJSON_*` variables |
+
+This exists because the hand-maintained copy that used to live in the README
+had drifted: `maxzoom` 16 against a `MAX_ZOOM` of 17, and bounds that
+excluded the entire BC coast while claiming coverage to the Greenwich
+meridian. A generated document cannot drift.
+
+Details worth knowing, all from the spec:
+
+- **`bounds` is `[west, south, east, north]`** (the spec says "left, bottom,
+  right, top"). Note this is *not* the order `ALLOW_*` uses internally, nor
+  the `(lat, lon)` order in `/viewer`'s `allow_bbox`.
+- **`center` is `[longitude, latitude, zoom]`**, and the spec requires it to
+  sit inside `bounds` with zoom between `minzoom` and `maxzoom`. The `VIEWER_*`
+  variables can legitimately be pointed outside the allowlist, so `center` is
+  omitted rather than emitted invalid.
+- **`vector_layers` is omitted.** It is marked REQUIRED in 3.0.0, but the spec
+  exempts tile sets with no layers concept, i.e. raster. For a raster set only
+  `tilejson` and `tiles` are required.
+- **There is no `format` field.** It is not defined by the spec — it appears
+  only in an aside — so the PNG type is conveyed by the `.png` extension in
+  the tile URL. There is likewise no field for tile pixel size.
+- **`attribution` is not markdown.** The spec says implementations MAY treat
+  it as HTML or as literal text, and never mentions markdown, so `**bold**`
+  shows up as literal asterisks. The default uses a real `©` character rather
+  than `&copy;` so it reads correctly either way.
+- **The spec mandates no URL path** for the document, and no MIME type.
+  `/tiles.json` is a convention — a sibling of the tile template — not a
+  standard. The response is served as `application/json` with
+  `Cache-Control: public, max-age=3600`, since the spec's only HTTP
+  requirement is that clients which cache must honour cache-control.
+- Gaia GPS does not consume TileJSON; it takes the `{z}/{x}/{y}` template.
+
+### Set `PUBLIC_BASE_URL` behind a reverse proxy
+
+With `PUBLIC_BASE_URL` empty, the tile URL is derived from the incoming
+request. Measured behaviour:
+
+| Request | Advertised tile URL |
+| --- | --- |
+| direct, no proxy | `http://host:8001/tiles/...` |
+| `X-Forwarded-Proto: https` only | `https://` but **internal host** |
+| `X-Forwarded-Host` only | **ignored entirely** |
+| `Host` preserved + `X-Forwarded-Proto` | correct |
+
+Two things have to hold for the derived URL to be right: the proxy must pass
+the original `Host` through, and it must send `X-Forwarded-Proto` with
+`FORWARDED_ALLOW_IPS` trusting it. Note the third row — uvicorn's
+`--proxy-headers` does **not** honour `X-Forwarded-Host`, so a proxy that
+rewrites `Host` to the backend produces an internal address regardless of what
+else it forwards. Setting `PUBLIC_BASE_URL` sidesteps both conditions and is
+the recommended option for any public deployment.
 
 ## Layer reference
 

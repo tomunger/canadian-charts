@@ -104,35 +104,25 @@ A public instance runs at `cnc.tumtum.com`:
 - Test tile: <http://cnc.tumtum.com/tiles/14/2418/5564.png>
 - Add to Gaia: `http://cnc.tumtum.com/tiles/{z}/{x}/{y}.png`
 
-For clients that accept a TileJSON description instead:
+Some clients (MapLibre, OpenLayers and others) can configure themselves from
+a **TileJSON** description instead of a URL template. The server generates one
+from its own live settings:
 
-```json
-{
-  "tilejson": "2.1.0",
-  "name": "Canadian Nautical Charts",
-  "description": "A caching server for Canadian Nautical charts",
-  "version": "1.0.0",
-  "attribution": "Canadian Hydrographics Serivice va a server hosted by Tom Unger. This project is an unaffiliated client of that public service; **do not use these tiles for navigation**. Always navigate from official, up-to-date paper or ECDIS charts.",
-  "scheme": "xyz",
-  "tiles": [
-    "https://cnc.tumtum.com/tiles/{z}/{x}/{y}.png"
-  ],
-  "minzoom": 4,
-  "maxzoom": 17,
-  "bounds": [
-    -145,
-    40,
-    -50,
-    85
-  ]
-}
+```
+http://<your-server>:8001/tiles.json
 ```
 
-`maxzoom` matches the server's `MAX_ZOOM`, and `bounds` is `[west, south,
-east, north]` matching its `ALLOW_LON_*` / `ALLOW_LAT_*` envelope. If you
-change either of those settings, change them here too — a client that trusts
-this description will skip tiles outside these bounds and request tiles the
-server rejects if they disagree.
+Because it is generated, its zoom range and bounds always match what the
+server will actually serve. There is nothing to keep in sync by hand.
+
+Gaia GPS does not read TileJSON — give it the `{z}/{x}/{y}` URL above.
+
+If your server sits behind a reverse proxy (as `cnc.tumtum.com` does), set
+`PUBLIC_BASE_URL` to the public address, e.g.
+`PUBLIC_BASE_URL=https://cnc.tumtum.com`. The spec requires the tile URLs
+inside the document to be absolute, and without this the server has to guess
+them from the incoming request — which only comes out right if your proxy
+both preserves the original `Host` and sends `X-Forwarded-Proto`.
 
 ## When charts don't appear
 

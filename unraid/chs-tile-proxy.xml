@@ -42,6 +42,8 @@ Use the URL `http://&lt;NAS-IP&gt;:8001/tiles/{z}/{x}/{y}.png` as a custom map s
 
   <Config Name="Max Tile Bytes" Target="MAX_TILE_BYTES" Default="2097152" Mode="" Description="Hard cap on upstream response size, in bytes. Default 2 MiB." Type="Variable" Display="advanced" Required="false" Mask="false">2097152</Config>
 
+  <Config Name="Public Base URL" Target="PUBLIC_BASE_URL" Default="" Mode="" Description="Absolute public base URL (e.g. https://charts.example.com) used for the tile endpoints inside /tiles.json. The TileJSON spec requires those to be absolute. Leave empty to derive them from the incoming request; set it when behind a reverse proxy that terminates TLS, or the document will advertise the internal http:// address." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="TileJSON Attribution" Target="TILEJSON_ATTRIBUTION" Default="" Mode="" Description="Attribution string in /tiles.json. Plain text or HTML, NOT markdown. Leave empty for the built-in CHS attribution." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Contact (User-Agent)" Target="CONTACT" Default="" Mode="" Description="Optional contact email or URL added to the outbound User-Agent so CHS can reach you. Strongly recommended when public." Type="Variable" Display="always" Required="false" Mask="false"></Config>
 
   <Config Name="Trusted Proxy IPs" Target="FORWARDED_ALLOW_IPS" Default="127.0.0.1" Mode="" Description="Comma-separated trusted-proxy IPs for X-Forwarded-For parsing. Set to your reverse-proxy IP (or * if you trust the surrounding network) so rate limits use the real client IP." Type="Variable" Display="advanced" Required="false" Mask="false">127.0.0.1</Config>

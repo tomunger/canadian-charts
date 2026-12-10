@@ -111,6 +111,43 @@ VIEWER_LAT = float(os.environ.get("VIEWER_LAT", "49.20"))
 VIEWER_LON = float(os.environ.get("VIEWER_LON", "-123.80"))
 VIEWER_ZOOM = int(os.environ.get("VIEWER_ZOOM", "11"))
 
+# --- TileJSON ---------------------------------------------------------------
+# Served from GET /tiles.json. Everything that describes what this server will
+# actually hand out -- bounds, maxzoom, the tile URL -- is derived from the
+# running configuration rather than written down, because a transcribed copy
+# drifts: the hand-maintained one in the README had maxzoom 16 against a
+# MAX_ZOOM of 17, and bounds that excluded the whole BC coast.
+TILEJSON_NAME = os.environ.get("TILEJSON_NAME", "Canadian Nautical Charts")
+TILEJSON_DESCRIPTION = os.environ.get(
+    "TILEJSON_DESCRIPTION",
+    "Canadian Hydrographic Service ENC charts, cached and served as XYZ tiles.",
+)
+
+# Plain text on purpose. The spec says an implementation MAY treat attribution
+# as HTML or as literal text, and says nothing at all about markdown, so
+# "**bold**" would show up as literal asterisks in a client that takes it
+# literally. A real (c) character works either way; "&copy;" would not.
+TILEJSON_ATTRIBUTION = os.environ.get(
+    "TILEJSON_ATTRIBUTION",
+    "Chart data \u00a9 Canadian Hydrographic Service / Fisheries and Oceans "
+    "Canada, served by an unaffiliated cache. NOT FOR NAVIGATION.",
+)
+
+# The server itself enforces no lower zoom bound, so 0 is the honest default.
+# Override to advertise a narrower useful range than the server will accept.
+TILEJSON_MINZOOM = int(os.environ.get("TILEJSON_MINZOOM", "0"))
+
+# The spec requires the tiles entry to be an absolute URL. Left empty it is
+# derived from the incoming request, which is correct only under both of:
+#   - the proxy passes the original Host through. Measured: the derived host
+#     comes from the Host header ONLY -- uvicorn's --proxy-headers does not
+#     honour X-Forwarded-Host, so a proxy that rewrites Host to the backend
+#     yields an internal address here no matter what it forwards.
+#   - the proxy sends X-Forwarded-Proto and FORWARDED_ALLOW_IPS trusts it,
+#     otherwise a TLS deployment advertises http://.
+# Setting this explicitly sidesteps both. Recommended for any public deploy.
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 # Web Mercator world half-extent in metres.
@@ -515,6 +552,51 @@ async def viewer_page() -> Response:
         # Never cache the page itself; it is a debugging tool and should always
         # reflect the running server.
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/tiles.json")
+async def tilejson(request: Request) -> Response:
+    """TileJSON 3.0.0 description of this tile set.
+
+    A raster tile set does not need `vector_layers`, so `tilejson` and `tiles`
+    are the only keys the spec requires; the rest are optional and derived
+    from the live config. Deliberately absent: `format`, which the spec never
+    defines as a field (it appears only in an aside), and anything describing
+    tile pixel size, for which the spec has no field at all. Not rate
+    limited -- like /healthz and /upstream it is cheap metadata.
+    """
+    base = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    doc: dict[str, object] = {
+        "tilejson": "3.0.0",
+        "name": TILEJSON_NAME,
+        "description": TILEJSON_DESCRIPTION,
+        "version": "1.0.0",
+        "attribution": TILEJSON_ATTRIBUTION,
+        "scheme": "xyz",
+        "tiles": [f"{base}/tiles/{{z}}/{{x}}/{{y}}.png"],
+        # Spec order is left, bottom, right, top -- NOT the (lat, lon) order
+        # used by ALLOW_* internally or by /viewer's allow_bbox.
+        "bounds": [ALLOW_LON_MIN, ALLOW_LAT_MIN, ALLOW_LON_MAX, ALLOW_LAT_MAX],
+        "minzoom": TILEJSON_MINZOOM,
+        "maxzoom": MAX_ZOOM,
+    }
+    # center is [lon, lat, zoom] and the spec requires it to sit inside bounds
+    # with zoom between minzoom and maxzoom. The VIEWER_* vars exist for the
+    # diagnostic map and can legitimately be pointed outside the allowlist, so
+    # omit center rather than emit a document that violates the spec.
+    if (
+        ALLOW_LON_MIN <= VIEWER_LON <= ALLOW_LON_MAX
+        and ALLOW_LAT_MIN <= VIEWER_LAT <= ALLOW_LAT_MAX
+        and TILEJSON_MINZOOM <= VIEWER_ZOOM <= MAX_ZOOM
+    ):
+        doc["center"] = [VIEWER_LON, VIEWER_LAT, VIEWER_ZOOM]
+    return Response(
+        content=json.dumps(doc, indent=2),
+        media_type="application/json",
+        # The spec's only HTTP guidance is that clients which cache MUST honour
+        # cache-control, so say something sensible rather than nothing.
+        headers={"Cache-Control": "public, max-age=3600"},
     )
 
 

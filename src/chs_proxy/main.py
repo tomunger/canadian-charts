@@ -6,6 +6,7 @@ import os
 import random
 import time
 from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError, version as _dist_version
 from pathlib import Path
 
 import httpx
@@ -101,8 +102,19 @@ MAX_TILE_BYTES = int(os.environ.get("MAX_TILE_BYTES", str(2 * 1024 * 1024)))
 # reach the operator instead of silently blocking. Recommended: an email
 # or URL.
 CONTACT = os.environ.get("CONTACT", "")
+
+# Read from installed package metadata rather than a literal, which had drifted
+# to 0.1 while pyproject said 0.2.0 and the released tags were at v0.4.0 -- so
+# CHS was being told a version that never existed. The fallback only applies
+# when running from a source tree with no install; the image always has one.
+try:
+    VERSION = _dist_version("chs-tile-proxy")
+except PackageNotFoundError:  # pragma: no cover - source checkout only
+    VERSION = "0+unknown"
+
 USER_AGENT = (
-    f"chs-tile-proxy/0.1 (+{CONTACT})" if CONTACT else "chs-tile-proxy/0.1"
+    f"chs-tile-proxy/{VERSION} (+{CONTACT})" if CONTACT
+    else f"chs-tile-proxy/{VERSION}"
 )
 
 # Where the /viewer map opens. Defaults to the Strait of Georgia, which has
@@ -495,10 +507,13 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 
 @app.get("/healthz")
+# Reports the running version so you can tell which build a deployment is on
+# without shelling into it -- :latest moves, and a pulled image is otherwise
+# opaque. Deliberately still does not contact CHS; see the docstring.
 async def healthz() -> dict[str, str]:
     # Deliberately does not touch upstream: this backs the container
     # HEALTHCHECK, and a CHS outage must not get the container killed.
-    return {"status": "ok"}
+    return {"status": "ok", "version": VERSION}
 
 
 @app.get("/upstream")

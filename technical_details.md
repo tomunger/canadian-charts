@@ -50,7 +50,17 @@ GET /viewer
 
 `/healthz` is a cheap liveness check and deliberately does **not** contact
 CHS — it backs the container `HEALTHCHECK`, and a CHS outage must not get the
-container killed. Use `/upstream` to ask about CHS instead.
+container killed. Use `/upstream` to ask about CHS instead. It returns the
+running version, which is the quickest way to tell what a deployment is
+actually on:
+
+```console
+$ curl -s http://localhost:8001/healthz
+{"status":"ok","version":"0.5.0"}
+```
+
+That matters because `:latest` moves. A pulled image is otherwise opaque, and
+a missing endpoint looks identical to a misconfiguration.
 
 `/upstream` reports circuit-breaker state, consecutive failure count and time
 since the last success. Add `?probe=true` to make one live request to the CHS
@@ -81,7 +91,7 @@ you usually only need to change `CACHE_DIR`.
 | `RATE_LIMIT` | `600/minute` | Per-IP rate limit shared across **all** `/tiles/...` requests. Format is [slowapi-style](https://slowapi.readthedocs.io/) (e.g. `300/minute`, `10/second`, `1000/hour`). Keep it generous: one map screen is roughly 20-40 tiles and each pan or zoom re-requests a screenful, so a legitimate client can want several hundred tiles a minute. Cache hits count toward it. This guards against abuse of the proxy, not against loading CHS — upstream load is bounded by `UPSTREAM_CONCURRENCY`. |
 | `UPSTREAM_CONCURRENCY` | `8` | Process-wide cap on simultaneous outbound requests to CHS. |
 | `MAX_TILE_BYTES` | `2097152` (2 MiB) | Hard cap on upstream response size; larger responses are rejected with HTTP 502. |
-| `CONTACT` | *(empty)* | Optional contact string (email or URL) appended to the outbound `User-Agent`. Strongly recommended when running publicly so CHS can reach you instead of silently blocking. |
+| `CONTACT` | *(empty)* | Optional contact string (email or URL) appended to the outbound `User-Agent`, which is `chs-tile-proxy/<version>` taken from installed package metadata. Strongly recommended when running publicly so CHS can reach you instead of silently blocking. |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted-proxy list for uvicorn's `--proxy-headers`. Set this to your reverse-proxy IP (or `*` if you trust the surrounding network) so the rate limiter sees real client IPs from `X-Forwarded-For`. |
 | `UPSTREAM_TIMEOUT` | `30` | Overall seconds to wait for a CHS response. On expiry the fetch is retried, then the request falls back to a stale cached tile or HTTP 503. |
 | `UPSTREAM_CONNECT_TIMEOUT` | `5` | Seconds allowed for the TCP+TLS connect phase alone. Kept short on purpose: when CHS is unwell it accepts the TCP connection and then stalls the TLS handshake for ~12s, and without a separate connect budget those doomed handshakes occupy `UPSTREAM_CONCURRENCY`. |

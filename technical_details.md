@@ -57,7 +57,7 @@ actually on:
 
 ```console
 $ curl -s http://localhost:8001/healthz
-{"status":"ok","version":"0.5.0"}
+{"status":"ok","version":"0.6.0"}
 ```
 
 That matters because `:latest` moves. A pulled image is otherwise opaque, and

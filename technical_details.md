@@ -6,6 +6,7 @@ with [README.md](README.md).
 - [How it works](#how-it-works)
 - [Endpoints](#endpoints)
 - [Configuration](#configuration)
+- [Rate limiting](#rate-limiting)
 - [Tile coordinate scheme](#tile-coordinate-scheme)
 - [Cache layout](#cache-layout)
 - [Behaviour when CHS is down](#behaviour-when-chs-is-down)
@@ -88,8 +89,12 @@ you usually only need to change `CACHE_DIR`.
 | `CACHE_MAX_BYTES` | `21474836480` (20 GiB) | On-disk cache size cap. A background task evicts oldest-mtime tiles when usage exceeds this. Set to `0` to disable eviction. |
 | `CACHE_EVICTION_INTERVAL_SECONDS` | `3600` | How often the eviction task runs. |
 | `ALLOW_LON_MIN` / `ALLOW_LAT_MIN` / `ALLOW_LON_MAX` / `ALLOW_LAT_MAX` | `-145` / `40` / `-50` / `85` | Lat/lon allowlist envelope. Tiles whose envelope does not intersect this bbox return HTTP 400. Default covers Canadian waters with offshore margin. |
-| `RATE_LIMIT` | `600/minute` | Per-IP rate limit shared across **all** `/tiles/...` requests. Format is [slowapi-style](https://slowapi.readthedocs.io/) (e.g. `300/minute`, `10/second`, `1000/hour`). Keep it generous: one map screen is roughly 20-40 tiles and each pan or zoom re-requests a screenful, so a legitimate client can want several hundred tiles a minute. Cache hits count toward it. This guards against abuse of the proxy, not against loading CHS — upstream load is bounded by `UPSTREAM_CONCURRENCY`. |
+| `RATE_LIMIT` | `10000/5 minutes;60000/1 hour` | Per-IP limit shared across **all** `/tiles/...` requests, cache hits included. **Several tiers may be given, separated by `;`, and every tier is enforced** — that is what the default does. A single short window cannot distinguish a person from a scraper, because panning re-requests a whole screenful (20-40 tiles) per frame, so a short window throttles ordinary use long before it inconveniences bulk downloading; `60/minute` and `600/minute` both failed this way. The two tiers split the job: `10000/5 minutes` is headroom to pan hard for minutes (~250-500 screenfuls), and `60000/1 hour` is what actually caps sustained downloading — without it the 5-minute tier alone permits 120k tiles/hour forever, enough to mirror a 150k-tile cache in about 76 minutes. Set to `off` (or `none`/`0`/`disabled`/`false`) to remove rate limiting entirely. An empty value falls back to this default rather than disabling, so clearing the field in a container's config is safe. Guards **this** server; outbound load on CHS is the separate `UPSTREAM_RPS`. |
+| `RATE_LIMIT_STRATEGY` | `fixed-window` | How windows are accounted. `fixed-window` is the default because it is the most burst-tolerant: the whole quota is spendable at once, which is exactly what a pan does. Its quirk is that quotas reset on wall-clock boundaries, so a client can spend two quotas back to back across one. `sliding-window-counter` removes that cheaply. `moving-window` is exact but stores a timestamp per request — up to 10,000 per client at the default limit — so it costs real memory. |
 | `UPSTREAM_CONCURRENCY` | `8` | Process-wide cap on simultaneous outbound requests to CHS. |
+| `UPSTREAM_RPS` | `10` | Sustained outbound requests per second to CHS. This is a **rate**; `UPSTREAM_CONCURRENCY` is a **count in flight**, and a concurrency cap alone does not bound load — 8 slots against a healthy CHS answering in ~0.25s is roughly 32 req/s, sustained, against a public government service. Set to `0` to disable. |
+| `UPSTREAM_BURST` | `20` | Token bucket capacity for `UPSTREAM_RPS`, so a cold cache can surge briefly before settling to the sustained rate. |
+| `UPSTREAM_RATE_MAX_WAIT` | `5` | Seconds a tile may wait for an outbound token before that attempt is abandoned and the request falls back to a stale tile or 503. Without a cap the queue would just move the stall from CHS into this process. Waiting for a token never counts toward the circuit breaker — the breaker is for CHS failing, not for us throttling ourselves. |
 | `MAX_TILE_BYTES` | `2097152` (2 MiB) | Hard cap on upstream response size; larger responses are rejected with HTTP 502. |
 | `CONTACT` | *(empty)* | Optional contact string (email or URL) appended to the outbound `User-Agent`, which is `chs-tile-proxy/<version>` taken from installed package metadata. Strongly recommended when running publicly so CHS can reach you instead of silently blocking. |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Trusted-proxy list for uvicorn's `--proxy-headers`. Set this to your reverse-proxy IP (or `*` if you trust the surrounding network) so the rate limiter sees real client IPs from `X-Forwarded-For`. |
@@ -106,6 +111,74 @@ you usually only need to change `CACHE_DIR`.
 | `TILEJSON_ATTRIBUTION` | CHS attribution + NOT FOR NAVIGATION | `attribution` field in `/tiles.json`. Plain text or HTML — **not** markdown; see below. |
 | `TILEJSON_MINZOOM` | `0` | `minzoom` advertised in `/tiles.json`. The server enforces no lower bound, so 0 is the honest default; raise it to advertise a narrower useful range. |
 | `LOG_LEVEL` | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+
+## Rate limiting
+
+There are two independent rates, and they protect different things. Confusing
+them is easy, because one is a rate and the other only looks like one.
+
+### Clients to this server: `RATE_LIMIT`
+
+Per client IP, shared across every `/tiles/...` request, counting cache hits.
+Keyed by `get_remote_address`, which reads `X-Forwarded-For` under
+`--proxy-headers`.
+
+The shape matters more than the number. Panning re-requests a whole screenful
+of 20-40 tiles per frame, so human use is **bursty**: minutes of hard panning,
+then a long quiet spell looking at one area. Bulk downloading is **flat**:
+moderate and unending. A single short window cannot tell these apart — it
+throttles the burst while barely inconveniencing the flat pull. That is why
+`60/minute` and then `600/minute` both had to be abandoned.
+
+Tiers solve it. The value may list several limits separated by `;`, and all of
+them are enforced:
+
+```
+RATE_LIMIT=10000/5 minutes;60000/1 hour
+```
+
+- `10000/5 minutes` — sized for the burst. Roughly 250-500 screenfuls in five
+  minutes, so ordinary panning never reaches it.
+- `60000/1 hour` — sized for the flat pull. This is the tier that does the
+  real work: the 5-minute tier *alone* permits 120,000 tiles/hour forever,
+  enough to mirror a 150,000-tile cache in about 76 minutes.
+
+A human stays under both. A scraper passes the first and is stopped by the
+second.
+
+Responses carry `X-RateLimit-*` and `Retry-After`. `/upstream` reports the
+configured value, the parsed tiers, and the strategy.
+
+**Turning it off:** `RATE_LIMIT=off` (also `none`, `0`, `disabled`, `false`).
+An *empty* value is not a disable — it falls back to the default, so that
+clearing the field in a container's configuration restores sane behaviour
+instead of silently removing the limiter.
+
+**Storage is in-memory**, so limits are per process and reset on restart. For
+a single container that is fine; running several replicas means each enforces
+the limit separately.
+
+### This server to CHS: `UPSTREAM_RPS`
+
+`UPSTREAM_CONCURRENCY` is **not** a rate limit. It caps how many requests are
+in flight, which bounds nothing over time: 8 slots against a healthy CHS
+answering in ~0.25 s is about 32 requests/second, sustained, forever, against
+a public government service.
+
+`UPSTREAM_RPS` (default 10/s) is the actual rate, implemented as a token
+bucket with capacity `UPSTREAM_BURST` (default 20) so a cold cache can still
+surge briefly. Set `UPSTREAM_RPS=0` to disable.
+
+Two details are deliberate:
+
+- The token is taken **before** the concurrency semaphore, so a request
+  waiting for a token is not holding one of the eight scarce slots.
+- Exhausting the bucket raises `UpstreamRateLimited`, which is *not* a
+  `TransientFetchError`. It is therefore never retried and never counts toward
+  the circuit breaker. The breaker exists to detect CHS failing; our own
+  throttle is not CHS failing, and letting it open the circuit would blame a
+  healthy service for local policy. The request falls back to a stale tile or
+  503 like any other upstream unavailability.
 
 ## Tile coordinate scheme
 
@@ -468,24 +541,30 @@ CHS is healthy, is the only real mitigation.
 
 ### Tiles return HTTP 429
 
-The client is over `RATE_LIMIT`, which is shared across all tile requests from
-one IP and counts cache hits as well as upstream fetches. The default of
-600/minute suits a single map client; raise it if you have several, or if a
-client re-requests aggressively while panning.
+The client is over `RATE_LIMIT`. See [Rate limiting](#rate-limiting) for what
+the tiers mean. The response carries `X-RateLimit-*` and `Retry-After`, and
+`/upstream` reports the configured value and the parsed tiers, so the limit in
+force is visible rather than guessed.
 
-**If the message reads `60 per 1 minute`, the value is coming from your
-container, not from this default.** Unraid templates up to v0.5.0 shipped
-`RATE_LIMIT=60/minute`, and Unraid bakes a template's value into the
+Hitting the 5-minute tier means genuinely heavy panning; hitting the hourly
+tier means sustained bulk fetching, which is what that tier is for.
+
+**If the message names a limit you did not set, it is coming from your
+container, not from the image.** Unraid bakes a template's value into the
 container's own configuration when it is created — so updating the template or
 pulling a new image will not change it. Edit the container's **Rate Limit**
-field directly (Docker → the container → Edit), set `600/minute`, and Apply.
-Clearing the field also works, which lets the image's own default apply.
+field directly (Docker → the container → Edit) and Apply. Clearing the field is
+safe: an empty value falls back to the image's default rather than disabling
+the limiter.
 
-60/minute is far too low to draw a map: one screen is 20-40 tiles, so a single
-client exhausts it in about a screen and a half. It went unnoticed for a while
-because the limiter used to be keyed per tile URL, which gave every distinct
-tile its own 60/minute bucket and so never bit during normal panning; it became
-visible only once that was fixed to be per client.
+Templates up to v0.5.0 shipped `RATE_LIMIT=60/minute`, which is far too low to
+draw a map — one screen is 20-40 tiles, so a single client exhausts it in about
+a screen and a half. It went unnoticed for a while because the limiter used to
+be keyed per tile URL, which gave every distinct tile its own bucket and so
+never bit during normal panning; it became visible only once that was fixed to
+be per client.
+
+To remove rate limiting entirely, set `RATE_LIMIT=off`.
 
 If the proxy sits behind a reverse proxy, check `FORWARDED_ALLOW_IPS` — without
 it the limiter sees the reverse proxy's IP for everyone and throttles all your

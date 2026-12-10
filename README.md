@@ -151,9 +151,19 @@ pan around the areas you actually care about in the viewer. Everything you
 look at gets saved, so the next outage shows you amber charts instead of red
 holes. A fresh install with an empty cache has nothing to fall back on.
 
+**If charts stop mid-pan with an error rather than fading out,** you may be
+hitting the rate limit. It is generous by default — 10,000 tiles in five
+minutes, which is a few hundred screenfuls, plus an hourly cap that only bulk
+downloading reaches — so normal use should never touch it. If you run several
+devices through one address and do hit it, raise `RATE_LIMIT` or set it to
+`off`. On Unraid, change the container's **Rate Limit** field rather than the
+template: Unraid keeps the value it was created with.
+
 For deeper diagnosis — reading the per-tile log, checking the upstream status
 endpoint, confirming an outage independently — see
-[technical_details.md](technical_details.md#troubleshooting).
+[technical_details.md](technical_details.md#troubleshooting), and
+[Rate limiting](technical_details.md#rate-limiting) for how the two limits
+(clients to this server, and this server to CHS) differ.
 
 ## Charts on a Garmin handheld
 

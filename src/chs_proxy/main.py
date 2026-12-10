@@ -13,6 +13,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from chs_proxy import viewer
+from limits import parse_many
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -80,19 +81,85 @@ ALLOW_LAT_MIN = float(os.environ.get("ALLOW_LAT_MIN", "40.0"))
 ALLOW_LON_MAX = float(os.environ.get("ALLOW_LON_MAX", "-50.0"))
 ALLOW_LAT_MAX = float(os.environ.get("ALLOW_LAT_MAX", "85.0"))
 
-# Rate limit applied per client IP across ALL tile requests. With
-# --proxy-headers, the client IP is sourced from X-Forwarded-For.
+# Rate limit applied per client IP across ALL tile requests, cache hits
+# included. With --proxy-headers, the client IP comes from X-Forwarded-For.
 #
-# This has to be generous: a single map screen is roughly 20-40 tiles, and
-# panning or zooming re-requests a whole screenful, so a real client can
-# legitimately ask for several hundred tiles a minute. Cache hits count too.
-# This limit exists to stop abuse of the proxy, not to protect CHS -- upstream
-# load is bounded by UPSTREAM_CONCURRENCY instead.
-RATE_LIMIT = os.environ.get("RATE_LIMIT", "600/minute")
+# The value may carry SEVERAL TIERS separated by ";", and every tier is
+# enforced. That is the point of the default. A single short window cannot
+# tell a human from a scraper, because both can ask for hundreds of tiles in
+# a few seconds -- panning re-requests a whole screenful (20-40 tiles) per
+# frame. So a one-minute limit throttles ordinary use long before it
+# inconveniences anyone downloading in bulk. Two tiers separate the two:
+#
+#   10000/5 minutes   headroom to pan hard for minutes on end (~250-500
+#                     screenfuls), which is what human use actually looks like
+#   60000/1 hour      the tier that stops sustained downloading. Without it
+#                     the 5-minute tier alone allows 120k tiles/hour forever,
+#                     enough to mirror a 150k-tile cache in about 76 minutes.
+#
+# Set to "off", "none", "0", "disabled" or "false" to turn client rate
+# limiting off entirely. This limit guards THIS server; outbound load on CHS
+# is a separate rate, bounded by UPSTREAM_RPS and UPSTREAM_CONCURRENCY.
+#
+# An EMPTY value falls back to the default below rather than disabling. That
+# is deliberate: Unraid bakes a template's value into the container, and the
+# documented way to undo a bad one is to clear the field. Clearing it must
+# restore the default, not silently remove rate limiting -- an unset variable
+# should fail safe, and turning the limiter off should take saying so.
+RATE_LIMIT = os.environ.get("RATE_LIMIT", "").strip() or "10000/5 minutes;60000/1 hour"
+
+_RATE_LIMIT_OFF = {"0", "off", "none", "no", "false", "disabled"}
+RATE_LIMIT_ENABLED = RATE_LIMIT.lower() not in _RATE_LIMIT_OFF
+
+# How windows are accounted. fixed-window is the default because it is the
+# most burst-tolerant: the whole quota is spendable at once, which is exactly
+# what a pan does. Its quirk is that quotas reset on wall-clock boundaries, so
+# a client can spend two quotas back to back across one. "sliding-window-
+# counter" removes that cheaply. "moving-window" is exact but stores a
+# timestamp per request -- up to 10000 per client at the default limit -- so
+# it costs real memory.
+_RATE_LIMIT_STRATEGIES = {"fixed-window", "moving-window", "sliding-window-counter"}
+RATE_LIMIT_STRATEGY = os.environ.get("RATE_LIMIT_STRATEGY", "fixed-window")
+if RATE_LIMIT_STRATEGY not in _RATE_LIMIT_STRATEGIES:
+    raise RuntimeError(
+        f"RATE_LIMIT_STRATEGY={RATE_LIMIT_STRATEGY!r} is not valid; "
+        f"expected one of {sorted(_RATE_LIMIT_STRATEGIES)}"
+    )
+
+# Parse at startup so a typo in a deployment variable fails here, loudly,
+# instead of on the first tile request -- the worst moment to find out.
+if RATE_LIMIT_ENABLED:
+    try:
+        _parsed_limits = parse_many(RATE_LIMIT)
+    except Exception as exc:
+        raise RuntimeError(
+            f"RATE_LIMIT={RATE_LIMIT!r} is not a valid limit string. Expected "
+            f'something like "10000/5 minutes;60000/1 hour", or "off" to '
+            f"disable rate limiting: {exc}"
+        ) from exc
+    RATE_LIMIT_DESCRIPTION = "; ".join(str(lim) for lim in _parsed_limits)
+else:
+    RATE_LIMIT_DESCRIPTION = "off"
 
 # Cap on concurrent outbound CHS requests from this process, so we never
 # hammer upstream regardless of how many clients are connected.
 UPSTREAM_CONCURRENCY = int(os.environ.get("UPSTREAM_CONCURRENCY", "8"))
+
+# Outbound RATE limit on CHS requests -- the second of the two rates this
+# proxy has to respect, and a different thing from UPSTREAM_CONCURRENCY above.
+# Concurrency bounds how many requests are in flight; this bounds how fast
+# they are issued. With 8 slots against a healthy CHS answering in ~0.25s, a
+# concurrency cap alone would let this proxy sustain roughly 32 requests per
+# second against a public government service, indefinitely. Set UPSTREAM_RPS
+# to 0 to disable this limit.
+UPSTREAM_RPS = float(os.environ.get("UPSTREAM_RPS", "10"))
+# Bucket capacity, so a cold cache can still surge briefly before settling to
+# the sustained rate.
+UPSTREAM_BURST = float(os.environ.get("UPSTREAM_BURST", "20"))
+# How long a tile may wait for a token before we give up that attempt and
+# serve stale-or-503. Without a cap, a queue here would just move the stall
+# from CHS into this process.
+UPSTREAM_RATE_MAX_WAIT = float(os.environ.get("UPSTREAM_RATE_MAX_WAIT", "5"))
 
 # Maximum bytes accepted in an upstream response body. Real chart tiles
 # are well under 100 KB; 2 MiB is a generous safety cap.
@@ -169,6 +236,78 @@ HALF = 20037508.342789244
 _inflight: dict[tuple[int, int, int], asyncio.Task[bytes]] = {}
 _inflight_lock = asyncio.Lock()
 _upstream_semaphore = asyncio.Semaphore(UPSTREAM_CONCURRENCY)
+
+
+class UpstreamRateLimited(Exception):
+    """Raised when our OWN outbound rate limit refused an upstream attempt.
+
+    Deliberately not a TransientFetchError. A transient error means CHS
+    failed, so it is retried and counts toward the circuit breaker. This means
+    we throttled ourselves, which is neither: retrying would just burn the
+    wait again, and recording a breaker failure would blame CHS for our own
+    policy and open the circuit against a service that is perfectly healthy.
+    """
+
+
+class TokenBucket:
+    """Limits the rate at which upstream requests are issued.
+
+    Sits in front of _upstream_semaphore rather than inside it: a request
+    waiting for a token must not be holding one of the scarce concurrency
+    slots while it waits.
+    """
+
+    def __init__(self, rate: float, capacity: float) -> None:
+        self.rate = max(rate, 0.0)
+        self.capacity = max(capacity, 1.0)
+        self._tokens = self.capacity
+        self._updated = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        return self.rate > 0
+
+    def _refill(self) -> None:
+        now = time.monotonic()
+        self._tokens = min(
+            self.capacity, self._tokens + (now - self._updated) * self.rate
+        )
+        self._updated = now
+
+    async def acquire(self, max_wait: float) -> bool:
+        """Take one token, waiting up to max_wait. False if it timed out."""
+        if not self.enabled:
+            return True
+        deadline = time.monotonic() + max_wait
+        while True:
+            async with self._lock:
+                self._refill()
+                if self._tokens >= 1:
+                    self._tokens -= 1
+                    return True
+                wait = (1 - self._tokens) / self.rate
+            if time.monotonic() + wait > deadline:
+                return False
+            # Several waiters may wake together and race for one token; the
+            # recheck under the lock above settles that, and the loser simply
+            # computes a fresh wait.
+            await asyncio.sleep(max(wait, 0.005))
+
+    async def snapshot(self) -> dict[str, object]:
+        async with self._lock:
+            if self.enabled:
+                self._refill()
+            return {
+                "enabled": self.enabled,
+                "rps": self.rate,
+                "burst": self.capacity,
+                "tokens_available": round(self._tokens, 2),
+                "max_wait_seconds": UPSTREAM_RATE_MAX_WAIT,
+            }
+
+
+_upstream_bucket = TokenBucket(UPSTREAM_RPS, UPSTREAM_BURST)
 
 
 class TransientFetchError(Exception):
@@ -321,6 +460,11 @@ async def _fetch_upstream_once(
         "layers": LAYERS,
         "transparent": "true",
     }
+    if not await _upstream_bucket.acquire(UPSTREAM_RATE_MAX_WAIT):
+        raise UpstreamRateLimited(
+            f"no upstream token within {UPSTREAM_RATE_MAX_WAIT}s "
+            f"(UPSTREAM_RPS={UPSTREAM_RPS})"
+        )
     async with _upstream_semaphore:
         try:
             async with client.stream("GET", CHS_EXPORT, params=params) as r:
@@ -500,7 +644,21 @@ async def lifespan(app: FastAPI):
         await app.state.client.aclose()
 
 
-limiter = Limiter(key_func=get_remote_address, default_limits=[RATE_LIMIT])
+# When disabled, slowapi returns from _check_request_limit before it ever
+# iterates the limit group (the `not self.enabled` guard), so the placeholder
+# is never parsed -- it only has to be syntactically valid at import time for
+# the decorator on serve_tile.
+_LIMITER_VALUE = RATE_LIMIT if RATE_LIMIT_ENABLED else "1/second"
+
+limiter = Limiter(
+    key_func=get_remote_address,
+    default_limits=[_LIMITER_VALUE],
+    enabled=RATE_LIMIT_ENABLED,
+    strategy=RATE_LIMIT_STRATEGY,
+    # Send X-RateLimit-* on responses so a 429 explains itself in the viewer's
+    # tile log instead of just showing up as a red square.
+    headers_enabled=True,
+)
 app = FastAPI(lifespan=lifespan, title="CHS Tile Proxy")
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -527,6 +685,16 @@ async def upstream_status(probe: bool = False) -> dict[str, object]:
         "seconds_since_last_success": snap["seconds_since_last_success"],
         "breaker_threshold": BREAKER_THRESHOLD,
         "breaker_cooldown_seconds": BREAKER_COOLDOWN_SECONDS,
+        # Both rates this proxy enforces, so a 429 or an unexpectedly slow
+        # tile can be traced to whichever one caused it without guesswork.
+        "client_rate_limit": {
+            "enabled": RATE_LIMIT_ENABLED,
+            "value": RATE_LIMIT if RATE_LIMIT_ENABLED else "off",
+            "tiers": RATE_LIMIT_DESCRIPTION,
+            "strategy": RATE_LIMIT_STRATEGY,
+        },
+        "outbound_rate_limit": await _upstream_bucket.snapshot(),
+        "outbound_concurrency": UPSTREAM_CONCURRENCY,
     }
     if probe:
         # The MapServer root, i.e. the export URL without the extension path.
@@ -555,7 +723,8 @@ async def viewer_page() -> Response:
         "max_zoom": MAX_ZOOM,
         "tile_size": TILE_SIZE,
         "cache_ttl_minutes": CACHE_TTL_MINUTES,
-        "rate_limit": RATE_LIMIT,
+        # Already reads "off" when disabled, so the panel needs no special case.
+        "rate_limit": RATE_LIMIT_DESCRIPTION,
         # [lat_min, lon_min, lat_max, lon_max]
         "allow_bbox": [ALLOW_LAT_MIN, ALLOW_LON_MIN, ALLOW_LAT_MAX, ALLOW_LON_MAX],
         "center": [VIEWER_LAT, VIEWER_LON],
@@ -621,7 +790,7 @@ async def tilejson(request: Request) -> Response:
 # bucket -- a client could sweep unlimited distinct tiles while a harmless
 # repeat of one cached tile got throttled. A fixed scope makes the bucket
 # per-client, which is what was intended.
-@limiter.shared_limit(RATE_LIMIT, scope="tiles")
+@limiter.shared_limit(_LIMITER_VALUE, scope="tiles")
 async def serve_tile(request: Request, z: int, x: int, y: int) -> Response:
     if z < 0 or z > MAX_ZOOM:
         raise HTTPException(status_code=400, detail="zoom out of range")
@@ -654,7 +823,7 @@ async def serve_tile(request: Request, z: int, x: int, y: int) -> Response:
 
     try:
         data = await task
-    except TransientFetchError as e:
+    except (TransientFetchError, UpstreamRateLimited) as e:
         log.warning("upstream unavailable for z=%s x=%s y=%s: %s", z, x, y, e)
         return stale_or_unavailable(path, z, x, y, str(e))
     finally:

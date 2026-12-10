@@ -465,6 +465,20 @@ one IP and counts cache hits as well as upstream fetches. The default of
 600/minute suits a single map client; raise it if you have several, or if a
 client re-requests aggressively while panning.
 
+**If the message reads `60 per 1 minute`, the value is coming from your
+container, not from this default.** Unraid templates up to v0.5.0 shipped
+`RATE_LIMIT=60/minute`, and Unraid bakes a template's value into the
+container's own configuration when it is created — so updating the template or
+pulling a new image will not change it. Edit the container's **Rate Limit**
+field directly (Docker → the container → Edit), set `600/minute`, and Apply.
+Clearing the field also works, which lets the image's own default apply.
+
+60/minute is far too low to draw a map: one screen is 20-40 tiles, so a single
+client exhausts it in about a screen and a half. It went unnoticed for a while
+because the limiter used to be keyed per tile URL, which gave every distinct
+tile its own 60/minute bucket and so never bit during normal panning; it became
+visible only once that was fixed to be per client.
+
 If the proxy sits behind a reverse proxy, check `FORWARDED_ALLOW_IPS` — without
 it the limiter sees the reverse proxy's IP for everyone and throttles all your
 clients as one.

@@ -36,7 +36,7 @@ Use the URL `http://&lt;NAS-IP&gt;:8001/tiles/{z}/{x}/{y}.png` as a custom map s
 
   <Config Name="Cache Size Cap (bytes)" Target="CACHE_MAX_BYTES" Default="21474836480" Mode="" Description="On-disk cache size cap in bytes. Default 21474836480 = 20 GiB. Set to 0 to disable eviction." Type="Variable" Display="advanced" Required="false" Mask="false">21474836480</Config>
 
-  <Config Name="Rate Limit" Target="RATE_LIMIT" Default="60/minute" Mode="" Description="Per-IP rate limit applied to /tiles/... e.g. 60/minute, 10/second, 1000/hour." Type="Variable" Display="advanced" Required="false" Mask="false">60/minute</Config>
+  <Config Name="Rate Limit" Target="RATE_LIMIT" Default="600/minute" Mode="" Description="Per-IP rate limit shared across ALL /tiles/... requests, cache hits included. Must be generous: one map screen is 20-40 tiles and every pan or zoom re-requests a screenful, so 60/minute throttles a single client after about a screen and a half. Raise it if several clients share one IP. This guards the proxy against abuse, not CHS - upstream load is capped by Upstream Concurrency instead." Type="Variable" Display="always" Required="false" Mask="false">600/minute</Config>
 
   <Config Name="Upstream Concurrency" Target="UPSTREAM_CONCURRENCY" Default="8" Mode="" Description="Maximum simultaneous outbound requests to CHS." Type="Variable" Display="advanced" Required="false" Mask="false">8</Config>
 

@@ -86,7 +86,15 @@ VIEWER_HTML = """<!DOCTYPE html>
   .latlon input:focus { outline: none; border-color: #4a5f7a; }
   .latlon input.bad { border-color: #f2706b; background: #1d1012; }
   .hint { color: #8b98a9; font-size: 11.5px; margin: 7px 0 0; }
-  .diagtile { position: relative; outline-offset: -2px; }
+  /* MUST be absolute. Leaflet places every tile with position:absolute plus a
+     transform. This selector has the same specificity as Leaflet's
+     .leaflet-tile and this <style> loads after leaflet.css, so `relative`
+     here won and dropped all 81 tiles into normal document flow -- the
+     transform then offset from the flowed position instead of the pane
+     origin, scattering tiles down the page and leaving only the handful
+     that happened to land in view. The badge does not need `relative`: an
+     absolutely-positioned box is already a containing block for one. */
+  .diagtile { position: absolute; outline-offset: -2px; }
   .diagtile img { width: 100%; height: 100%; display: block; }
   .badges .diagtile.b-hit   { outline: 2px solid rgba(78,201,160,.85) }
   .badges .diagtile.b-miss  { outline: 2px solid rgba(90,169,240,.85) }

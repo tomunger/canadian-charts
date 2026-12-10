@@ -79,6 +79,12 @@ VIEWER_HTML = """<!DOCTYPE html>
   td.detail { white-space: normal; color: #b9c5d3; max-width: 150px; }
   .s-ok { color: #4ec9a0 } .s-bad { color: #f2706b } .s-warn { color: #e3b341 }
   label.chk { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; }
+  .latlon { display: flex; gap: 6px; align-items: center; }
+  .latlon input { flex: 1 1 auto; min-width: 0; background: #0b0f14; border: 1px solid #263141;
+                  border-radius: 5px; color: #e6edf3; padding: 6px 8px; font: inherit;
+                  font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .latlon input:focus { outline: none; border-color: #4a5f7a; }
+  .latlon input.bad { border-color: #f2706b; background: #1d1012; }
   .hint { color: #8b98a9; font-size: 11.5px; margin: 7px 0 0; }
   .diagtile { position: relative; outline-offset: -2px; }
   .diagtile img { width: 100%; height: 100%; display: block; }
@@ -109,6 +115,17 @@ VIEWER_HTML = """<!DOCTYPE html>
         <button id="copy">Copy</button>
       </div>
       <p class="hint" id="cfghint"></p>
+    </div>
+
+    <div class="sect">
+      <h2>Location</h2>
+      <div class="latlon">
+        <input id="latlon" spellcheck="false" autocomplete="off" aria-label="Map centre latitude and longitude">
+        <button id="go">Go</button>
+      </div>
+      <p class="hint">Centre of the map, at zoom <span id="zlvl">-</span>. Edit and press
+      Enter to jump there. Decimal (<code>49.2, -123.8</code>) or degrees and
+      minutes (<code>49 12.0 N, 123 48.0 W</code>).</p>
     </div>
 
     <div class="sect">
@@ -306,6 +323,75 @@ VIEWER_HTML = """<!DOCTYPE html>
     color: "#e3b341", weight: 1, dashArray: "5 4", fill: false, interactive: false
   }).addTo(map).bindTooltip("allowed bbox - tiles outside return HTTP 400",
                             { permanent: false, className: "bboxlab" });
+
+  // --- map centre readout, and jump-to -------------------------------------
+  // Positions on a chart are normally written in degrees and decimal minutes,
+  // so accepting only decimal degrees would be an awkward fit here. Both are
+  // taken, with or without hemisphere letters.
+  function parseOne(part, hemis) {
+    var hemi = null;
+    for (var i = 0; i < hemis.length; i++) {
+      if (part.indexOf(hemis.charAt(i)) >= 0) { hemi = hemis.charAt(i); break; }
+    }
+    var nums = part.match(/-?\\d+(?:\\.\\d+)?/g);
+    if (!nums || nums.length > 3) { return null; }
+    nums = nums.map(Number);
+    var v = Math.abs(nums[0]) + (nums[1] || 0) / 60 + (nums[2] || 0) / 3600;
+    if (nums[0] < 0) { v = -v; }
+    if (hemi === "S" || hemi === "W") { v = -Math.abs(v); }
+    else if (hemi === "N" || hemi === "E") { v = Math.abs(v); }
+    return v;
+  }
+
+  function parseLatLon(str) {
+    var t = str.toUpperCase().replace(/[\\u00B0\\u2032\\u2033\\u2019\\u201D'"]/g, " ");
+    var halves, m, i;
+    if (t.indexOf(",") >= 0) {
+      i = t.indexOf(",");
+      halves = [t.slice(0, i), t.slice(i + 1)];
+    } else if ((m = t.match(/^(.*?[NS])(.*)$/))) {
+      halves = [m[1], m[2]];
+    } else {
+      var nums = t.match(/-?\\d+(?:\\.\\d+)?/g);
+      if (!nums || nums.length % 2 !== 0) { return null; }
+      halves = [nums.slice(0, nums.length / 2).join(" "),
+                nums.slice(nums.length / 2).join(" ")];
+    }
+    var lat = parseOne(halves[0], "NS"), lon = parseOne(halves[1], "EW");
+    if (lat === null || lon === null) { return null; }
+    if (!isFinite(lat) || !isFinite(lon)) { return null; }
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) { return null; }
+    return [lat, lon];
+  }
+
+  var llInput = document.getElementById("latlon");
+  var zlvl = document.getElementById("zlvl");
+
+  function syncLatLon() {
+    zlvl.textContent = map.getZoom();
+    // Don't overwrite what the user is in the middle of typing.
+    if (document.activeElement === llInput) { return; }
+    var c = map.getCenter();
+    llInput.value = c.lat.toFixed(5) + ", " + c.lng.toFixed(5);
+    llInput.classList.remove("bad");
+  }
+
+  function gotoLatLon() {
+    var p = parseLatLon(llInput.value);
+    if (!p) { llInput.classList.add("bad"); return; }
+    llInput.classList.remove("bad");
+    llInput.blur();
+    map.setView(p, map.getZoom());
+  }
+
+  map.on("move", syncLatLon);
+  map.on("zoomend", syncLatLon);
+  llInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); gotoLatLon(); }
+  });
+  llInput.addEventListener("blur", syncLatLon);
+  document.getElementById("go").addEventListener("click", gotoLatLon);
+  syncLatLon();
 
   function applyBadges() {
     document.getElementById("map").classList.toggle(

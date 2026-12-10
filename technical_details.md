@@ -277,10 +277,18 @@ and size:
 | amber `STALE` | CHS unreachable; a cached tile past its TTL was served |
 | red, hatched | failed — the badge and log carry the HTTP status and reason |
 
-The side panel adds a per-tile log, outcome counts, slowest and median
-latency, a live `/upstream` readout with an on-demand CHS probe, the
-`{z}/{x}/{y}` template to paste into a map client, and the allowed-bbox
-rectangle so an HTTP 400 outside it explains itself. Server config is injected
+The side panel adds a **Location** box showing the map centre, a per-tile log,
+outcome counts, slowest and median latency, a live `/upstream` readout with an
+on-demand CHS probe, the `{z}/{x}/{y}` template to paste into a map client, and
+the allowed-bbox rectangle so an HTTP 400 outside it explains itself.
+
+The Location box tracks the centre as you pan and accepts an edit to jump
+somewhere. It takes decimal degrees (`49.2, -123.8`) and degrees with decimal
+minutes (`49 12.0 N, 123 48.0 W`), with or without hemisphere letters, since
+positions on a chart are normally written the second way. Unparseable input
+turns the field red and moves nothing. The zoom is kept; only the centre
+changes. Without this the viewer is hard to orient: there is no basemap under
+the chart, so a sparsely cached area gives no clue where you are. Server config is injected
 into the page at render time, so it always reflects the running proxy.
 
 Two caveats. The map chrome loads Leaflet from unpkg (with SRI hashes), so the

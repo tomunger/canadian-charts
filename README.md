@@ -132,8 +132,9 @@ This is the single most common reason charts stop appearing, and there is
 nothing to fix on your end — it comes back on its own, and the server picks up
 again without a restart.
 
-Open `http://<your-server>:8001/viewer` to find out. It colours every chart
-square by what happened:
+Open `http://<your-server>:8001/viewer` to find out. The **Location** box
+shows where the map centre is, and you can type a position into it to jump
+there. It colours every chart square by what happened:
 
 | What you see | What it means |
 | --- | --- |

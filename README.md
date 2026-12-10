@@ -118,15 +118,21 @@ For clients that accept a TileJSON description instead:
     "https://cnc.tumtum.com/tiles/{z}/{x}/{y}.png"
   ],
   "minzoom": 4,
-  "maxzoom": 16,
+  "maxzoom": 17,
   "bounds": [
-    -133,
-    7,
-    0,
-    80
+    -145,
+    40,
+    -50,
+    85
   ]
 }
 ```
+
+`maxzoom` matches the server's `MAX_ZOOM`, and `bounds` is `[west, south,
+east, north]` matching its `ALLOW_LON_*` / `ALLOW_LAT_*` envelope. If you
+change either of those settings, change them here too — a client that trusts
+this description will skip tiles outside these bounds and request tiles the
+server rejects if they disagree.
 
 ## When charts don't appear
 
